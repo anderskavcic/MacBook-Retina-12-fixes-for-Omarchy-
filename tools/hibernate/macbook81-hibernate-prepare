@@ -1,0 +1,38 @@
+#!/bin/bash
+# MacBook8,1: make the machine safe to hibernate.
+# ExecStartPre of systemd-hibernate.service and systemd-suspend-then-hibernate.
+# Hibernation-scoped on purpose: working s2idle suspend is untouched.
+#
+# Exits non-zero ONLY if zram is still an active swap: aborting the hibernate
+# beats hanging at "PM: hibernation: hibernation entry" and being forced off.
+set -u
+
+# 1. zram must not be active swap when the image is written. Upstream ranks it
+#    at swap-priority 100, above the hibernation swapfile's pri=0
+#    (/usr/lib/systemd/zram-generator.conf.d/90-omarchy.conf).
+#    Stop the UNIT rather than raw swapoff: the unit owns the device lifecycle.
+if swapon --show=NAME --noheadings | grep -qx /dev/zram0; then
+  timeout 30 systemctl stop dev-zram0.swap || timeout 30 swapoff /dev/zram0 || true
+  if swapon --show=NAME --noheadings | grep -qx /dev/zram0; then
+    echo "macbook81-hibernate-prepare: /dev/zram0 still active swap; aborting hibernate" >&2
+    exit 1
+  fi
+  echo "macbook81-hibernate-prepare: dev-zram0.swap stopped"
+fi
+
+# 2. ARPT (BCM4350 Wi-Fi, 0000:01:00.0) armed as an S4 wake source is the
+#    suspected cause of the firmware re-powering the machine ~1s after S4.
+#    Writing the device name toggles it. Field compare, no regex.
+if awk '$1=="ARPT" && $3=="*enabled"{f=1} END{exit !f}' /proc/acpi/wakeup; then
+  echo ARPT > /proc/acpi/wakeup && echo "macbook81-hibernate-prepare: ARPT S4 wake disarmed"
+fi
+
+# 3. omarchy-nvme-suspend-fix.service pins d3cold_allowed=0 on 0000:01:00.0 --
+#    the Wi-Fi card on this machine, not the NVMe (that is 0000:03:00.0).
+#    Let it reach D3cold for the hibernate; restore afterwards.
+if [[ -w /sys/bus/pci/devices/0000:01:00.0/d3cold_allowed ]]; then
+  echo 1 > /sys/bus/pci/devices/0000:01:00.0/d3cold_allowed &&
+    echo "macbook81-hibernate-prepare: 01:00.0 d3cold_allowed=1"
+fi
+
+exit 0

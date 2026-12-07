@@ -16,7 +16,9 @@ touchpad, and suspend. Two kernel parameters and one small sleep hook.
 | Wi-Fi | Broadcom BCM4350 `14e4:43a3` |
 | Boot ROM | `481.0.0.0.0` |
 
-Verified on **Omarchy 4.0.2**, kernel **7.1.9-arch1-2**, limine + UKI, LUKS root.
+First verified on **Omarchy 4.0.2**, kernel **7.1.9-arch1-2**, limine + UKI, LUKS root.
+Re-verified after every Omarchy upgrade since, most recently **Omarchy 4.6.0**, kernel
+**7.3.6-11-omarchy** (2026-12-07): all fixes survive upgrades untouched.
 
 ## Symptoms this fixes
 
@@ -73,10 +75,11 @@ whole time. Two things have to both be missing for that, and here they are:
   which the fix above mandates — it stays powered. **This repo's own suspend fix is what makes the
   problem visible**, which is why nobody upstream has hit it on this model.
 
-Omarchy ships `/usr/lib/systemd/system-sleep/keyboard-backlight`, which looks like it would help
-and cannot: it is installed mode **`644`**, and `systemd-sleep` runs only *executables* — it skips
-non-executable files silently, with no warning. Its one branch matches `hibernate`, never
-`suspend`, so it would be the wrong hook even with the bit set.
+Omarchy has its own `keyboard-backlight` sleep hook, which looks like it would help and cannot:
+it only acts on `hibernate`, never `suspend`. On installs where it is present in
+`/usr/lib/systemd/system-sleep/` **and executable**, delete it once the hook below is installed —
+`systemd-sleep` runs all hooks **in parallel**, so the two race over the saved brightness value
+and a resume can come back dark. The hook below already covers its purpose.
 
 The fix saves and zeroes the level on the way down and restores it on the way up, reusing
 Omarchy's own `omarchy-brightness-keyboard`:
@@ -166,16 +169,34 @@ Full diagnosis, the three known-working community drivers, and the plan:
 > reboot. That collides with the `s2idle` fix above, so test suspend as part of the acceptance
 > criteria, not afterwards.
 
+## Critical battery: power off, don't hibernate
+
+Since Omarchy 4.0.6 hibernation is set up by default, so UPower's `CriticalPowerAction=Auto`
+resolves to a hibernate variant — which does not work on this model (next section). At critical
+battery the machine then tries to hibernate instead of shutting down cleanly.
+
+```sh
+sudo install -Dm644 conf/90-macbook81-critical-poweroff.conf /etc/UPower/UPower.conf.d/90-macbook81-critical-poweroff.conf
+sudo systemctl restart upower
+```
+
+Check: `gdbus call --system -d org.freedesktop.UPower -o /org/freedesktop/UPower -m org.freedesktop.UPower.GetCriticalAction`
+should print `('PowerOff',)`.
+
 ## Open issue: hibernation
 
 Suspend (s2idle) is solid. **Hibernate does not work on this model** and is not fixed here.
 
-- The machinery works — the image builds and the machine genuinely enters ACPI S4 — but the
-  **Apple firmware powers it back on ~1 second later.** It will not stay off.
-- Cost of investigating: two forced power-offs and one black-screen boot. No filesystem damage,
-  but **do not retry casually** — use `/sys/power/pm_test` first.
-- Full write-up, everything tried, and how to pick it up safely:
-  **[HIBERNATION-STATUS.md](HIBERNATION-STATUS.md)**. PRs welcome.
+- **Do not use System menu → Hibernate.** Omarchy shows it because its availability check passes;
+  it still costs you the session.
+- What works (kernel 7.3.6): freezing, device suspend, and writing the image and reading it back.
+- What fails: **resuming from the image at the next boot** — it loads, the screen stays black,
+  and the machine resets itself. The driver at fault is not yet identified.
+- Omarchy 4.6.0 also installs the `facetimehd` camera driver, which deadlocks the hibernation
+  freeze unless unloaded first. Omarchy guards its own systemd units; manual tests must do it.
+- Full write-up, corrections to earlier conclusions, the traps, and a safe test ladder in
+  [`tools/hibernate/`](tools/hibernate/): **[HIBERNATION-STATUS.md](HIBERNATION-STATUS.md)**.
+  PRs welcome.
 
 ## Wi-Fi
 
@@ -196,7 +217,8 @@ Wi-Fi works out of the box on Omarchy — no driver work needed. One limitation:
 - Root cause diagnosed by **matthiasjg**, independently confirmed by **jpumfrey**, in
   [basecamp/omarchy#1954](https://github.com/basecamp/omarchy/issues/1954).
 - This repo adds the suspend finding (the upstream detach hook is harmful), the
-  keyboard-backlight-on-suspend fix and its root cause, the hibernation investigation, the
+  keyboard-backlight-on-suspend fix and its root cause, the hibernation investigation and test
+  tooling, the critical-battery fix, the
   Wi-Fi/WPA3 limitation, and a SKILL for agents.
 
 ## Licence

@@ -1,0 +1,36 @@
+#!/bin/bash
+# MacBook8,1: undo macbook81-hibernate-prepare.
+# ExecStopPost, so it runs after a successful resume AND after an aborted or
+# failed hibernate. Never fails the unit.
+set -u
+
+if [[ -w /sys/bus/pci/devices/0000:01:00.0/d3cold_allowed ]]; then
+  echo 0 > /sys/bus/pci/devices/0000:01:00.0/d3cold_allowed 2>/dev/null &&
+    echo "macbook81-hibernate-restore: 01:00.0 d3cold_allowed=0"
+fi
+
+if awk '$1=="ARPT" && $3=="*disabled"{f=1} END{exit !f}' /proc/acpi/wakeup; then
+  echo ARPT > /proc/acpi/wakeup 2>/dev/null && echo "macbook81-hibernate-restore: ARPT re-armed"
+fi
+
+# Reviving zram needs more than swapon, and more than starting the unit:
+#   - stopping dev-zram0.swap does NOT reliably reset the device (the reset
+#     races with swapoff and fails with EBUSY), so disksize/comp_algorithm stay
+#     set;
+#   - zram-generator then refuses to configure it again ("zram: Can't change
+#     algorithm for initialized device"), systemd-zram-setup@zram0.service
+#     fails, and dev-zram0.swap fails with 'dependency';
+#   - the failed unit state then blocks later start attempts.
+# So: reset the device explicitly, clear the failed state, then start the unit
+# and let the generator do disksize -> comp_algorithm -> mkswap -> swapon.
+if ! swapon --show=NAME --noheadings | grep -qx /dev/zram0; then
+  [[ -w /sys/block/zram0/reset ]] && echo 1 > /sys/block/zram0/reset 2>/dev/null
+  systemctl reset-failed dev-zram0.swap systemd-zram-setup@zram0.service 2>/dev/null
+  if timeout 60 systemctl start dev-zram0.swap; then
+    echo "macbook81-hibernate-restore: dev-zram0.swap started"
+  else
+    echo "macbook81-hibernate-restore: could not restart dev-zram0.swap (zram absent until reboot)" >&2
+  fi
+fi
+
+exit 0

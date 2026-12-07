@@ -2,119 +2,143 @@
 
 **Status: does not work. Not fixed. PRs welcome.**
 
-Suspend (`s2idle`) works perfectly — see the [README](README.md). Hibernation does not, and the
-investigation cost **two forced power-offs and one black-screen boot**. No filesystem damage
-resulted, but **do not retry casually.** Use `/sys/power/pm_test` (below) before ever triggering a
-real hibernate.
+Suspend (`s2idle`) works perfectly — see the [README](README.md). Hibernation does not.
 
-Tested on Omarchy 4.0.2, kernel 7.1.9-arch1-2, limine + UKI, LUKS root, btrfs, 8 GB RAM.
+Last tested **2026-12-07** on Omarchy 4.6.0, kernel 7.3.6-11-omarchy, limine + UKI, LUKS root,
+btrfs, 8 GB RAM. Earlier rounds: Omarchy 4.0.2 / kernel 7.1.9 (2026-09-01) and Omarchy 4.0.6 /
+kernel 7.2.8 (2026-10-21).
 
-## What is actually wrong
+## Where it stands
 
-The hibernate machinery itself works. One attempt got all the way in:
+| Phase | Result |
+|---|---|
+| Freeze tasks, suspend devices, platform, CPUs (`pm_test` ladder) | ✅ passes at every level |
+| Build the image, **write it to the swapfile, read it back, restore** (`test_resume`) | ✅ passes, 13 s |
+| Real hibernate in `reboot` mode: image written, machine reboots | ✅ |
+| **Resume from that image at the next boot** | ❌ image is found and loaded, screen stays black, then the **machine resets itself** |
+| Firmware S4 power-off (`platform` mode) | ❓ not retested since 2026-09; then it entered S4 and the firmware powered back on ~1 s later |
 
-```
-PM: hibernation: Allocated 2639208 kbytes in 0.51 seconds (5174.91 MB/s)
-PM: hibernation: Normal pages needed: 611097 + 1024, available pages: 1460356
-ACPI: PM: Waking up from system sleep state S4      <- it really did enter S4
-usb usb1: root hub lost power or was reset         <- hardware really did power down
-```
+So the open fault is **restoring the image after a real restart**, when the hardware has been
+reset. `test_resume` cannot exercise that: the devices never lose power there. The failed resume
+boot leaves no journal and no pstore record, so the driver at fault is not yet identified.
 
-The image is built, ACPI S4 is entered, the USB root hubs genuinely lose power — and then **the
-Apple firmware powers the machine back on about one second later.** It will not stay off. The
-kernel then resumes cleanly, so nothing is broken; the machine just refuses to remain in S4.
+Cost so far: **six** forced power-offs or lost sessions. No filesystem damage, but **do not retry
+casually** and never from the desktop.
 
-## Attempts
+## ⚠ Omarchy makes hibernation reachable anyway
 
-| # | `zram0` | `HibernateMode` | Result |
-|---|---|---|---|
-| 1 | on, prio 100 | `platform` (default) | **Hang** at `PM: hibernation: hibernation entry`. Forced power-off |
-| 2 | **off** | `platform` | Image built, **entered S4**, firmware re-powered ~1s later, kernel resumed cleanly |
-| 3 | off | **`shutdown`** | **Hang** at `hibernation entry`. Forced power-off → black-screen boot → second power-off |
+Since Omarchy 4.0.6 hibernation is set up by default, and nothing knows it is broken here:
 
-## Findings
+- **System menu → Hibernate is live** (`omarchy-hibernation-available` passes). Do not click it.
+  To remove it: `omarchy-hibernation-remove`, or override the entry in
+  `~/.config/omarchy/omarchy-menu.jsonc`.
+- **Critical battery triggers it automatically.** UPower's `CriticalPowerAction=Auto` resolves to
+  a hibernate variant, so `upowerd` requests `suspend-then-hibernate`. Hiding the menu entry does
+  not cover this. Fix: [`conf/90-macbook81-critical-poweroff.conf`](conf/90-macbook81-critical-poweroff.conf)
+  — see the README.
 
-- **`zram0` at priority 100 causes the hang.** It sits above the swapfile's priority 0. With zram
-  on, hibernate hangs outright at `hibernation entry`; with it off, attempt 2 reached S4.
-  `swapoff /dev/zram0` helps but **does not stick** — zram's systemd unit re-enables it across a
-  sleep cycle. A durable fix needs the priority lowered or the zram swap dropped entirely.
-- **`HibernateMode=shutdown` made it worse.** It hung where the default `platform` had at least
-  reached S4. The usual "set `HibernateMode=shutdown` on a Mac" advice does not apply here.
-- **No driver is at fault.** `/sys/power/pm_test` passed at **every** level — `freezer`,
-  `devices`, `platform`, `processors`, `core` — including
-  `Disabling non-boot CPUs ... Enabling non-boot CPUs`. `core` is the deepest level; it does
-  everything except write the image and power off. So the freeze, device-suspend and CPU paths
-  are all healthy. `brcmfmac`, `applespi` and `i915` froze and thawed without complaint.
-- **Therefore the SPI-detach designs are solving a non-problem.** Do **not** build an initramfs
-  `spi-detach` hook, an `applespi-rebind.service`, or a detach-on-hibernate sleep hook. The
-  `pm_test` results rule out the premise those are built on.
-- **The hangs revealed nothing** beyond "it stopped here", because journald cannot flush to disk
-  once hibernation starts. Add `no_console_suspend` to the kernel command line before
-  investigating further.
+## Corrections to earlier versions of this document
 
-## Prime suspect
+Earlier revisions stated conclusions that later testing disproved. If you read them before:
 
-`/proc/acpi/wakeup` on this machine:
+- ~~"`zram0` at priority 100 causes the hang."~~ **Wrong.** On 2026-10-21 hibernation failed
+  identically with zram absent. It was correlation.
+- ~~"It hangs at `PM: hibernation: hibernation entry`."~~ **Unproven.** That is merely the last
+  line journald managed to flush; nothing after the freeze reaches the disk. The 2026-12 tests
+  show the path continues well past that point.
+- "`ARPT` armed as an S4 wake source is the prime suspect" — still unverified. Disarming it did
+  not change the outcome of any attempt, but the S4 power-off path has not been reached again
+  since.
 
-```
-ARPT      S4    *enabled   pci:0000:01:00.0     <- Broadcom Wi-Fi, armed for S4
-XHC1      S3    *enabled   pci:0000:00:14.0     <- USB
-LID0      S4    *enabled   platform:PNP0C0D:00  <- lid
-```
+## New in Omarchy 4.6.0: `facetimehd` is a second hang source
 
-The Wi-Fi card is armed as an **S4** wake source and Wi-Fi was connected during every attempt.
-A wake source that was never disarmed is consistent with the firmware re-powering the machine
-about a second after S4 entry.
+Omarchy 4.6.0 installs `facetimehd-dkms` on Macs with the Broadcom 1570 camera. Upstream states
+the driver **deadlocks the hibernation freeze**, and guards it with drop-ins on
+`systemd-hibernate`, `systemd-hybrid-sleep` and `systemd-suspend-then-hibernate` that run
+`omarchy-system-sleep-facetimehd pre|post` (unloads and reloads the module).
 
-Also relevant: Apple firmware on this model is documented to auto-power-on shortly after
-hibernating when a USB or Thunderbolt device is attached. Unplugging external USB before testing
-is worth doing regardless.
+That guard only exists inside the systemd units. **Anything that writes `/sys/power/state`
+directly bypasses it** and must unload `facetimehd` itself — the test script below does. The
+driver was not installed during the 2026-09 and 2026-10 failures, so it does not explain them.
 
-## Use `pm_test` before any real attempt
+## Traps that cost a power-off each — do not repeat
 
-`/sys/power/pm_test` runs the hibernate path up to a chosen phase, waits 5 seconds, then resumes —
-with **no image write and no power-off**. It is far cheaper than a forced power-off.
+- **`systemctl hibernate` is asynchronous.** It returns when logind accepts the request, not when
+  the hibernate finishes. A loop of `echo <level> > /sys/power/pm_test; systemctl hibernate`
+  fires every iteration at once, the script then resets `pm_test` to `none`, and the queued job
+  runs afterwards **as a real hibernate**. Drive `pm_test` by writing `/sys/power/state` directly
+  (it blocks), and re-read `pm_test` before every write.
+- **Test from a text console, not the desktop.** With `quiet splash` and Hyprland running, kernel
+  console output is invisible. On the built-in keyboard the VT switch is **Ctrl+Alt+Fn+F2**
+  (`applespi` defaults to media keys); back with Ctrl+Alt+Fn+F1.
+- **`loglevel=0` hides everything even on the console.** Raise it for the test
+  (`echo 7 > /proc/sys/kernel/printk`). `dmesg -n` cannot restore `0` afterwards; write procfs.
+- **`sudo` runs commands in a pty**, so `tty` reports `/dev/pts/N` on a real console. Check
+  `/sys/class/tty/tty0/active` instead.
+- **`HibernateMode=shutdown` made things worse** in 2026-09, despite being the usual Mac advice.
+- **Reviving zram needs a device reset**, not `swapon`:
+  `echo 1 > /sys/block/zram0/reset`, `systemctl reset-failed dev-zram0.swap systemd-zram-setup@zram0.service`,
+  `systemctl start dev-zram0.swap`. A reboot also restores it.
+- **`systemd-sleep` runs its hooks in parallel**, not in name order. A filename prefix orders
+  nothing.
+
+## Test tooling
+
+[`tools/hibernate/`](tools/hibernate/) holds what produced the table above:
+
+| File | Purpose |
+|---|---|
+| `test-hibernate-pmtest.sh` | Synchronous, logged test ladder. No argument: the five `pm_test` levels. `--test-resume`: adds the image write + read-back. `--reboot`: a **real** hibernate in `reboot` mode |
+| `macbook81-hibernate-prepare` / `-restore` | Swap zram off, disarm `ARPT`, allow D3cold on the Wi-Fi card — and undo it |
+| `10-macbook81.conf` | Optional drop-in wiring those two into `systemd-hibernate.service` |
 
 ```sh
-# levels: freezer -> devices -> platform -> processors -> core (deepest)
-echo devices | sudo tee /sys/power/pm_test
-sudo systemctl hibernate          # returns on its own after ~5s
-journalctl -k -b | grep -iE 'hibernation (entry|exit)|Suspending console|non-boot CPUs'
-
-echo none | sudo tee /sys/power/pm_test   # ALWAYS reset, or real hibernate will not work
+# From a text console (Ctrl+Alt+Fn+F2). Save your work first.
+sudo bash tools/hibernate/test-hibernate-pmtest.sh                 # safe: no image, no power-off
+sudo bash tools/hibernate/test-hibernate-pmtest.sh --test-resume   # safe: image written and read back
+sudo bash tools/hibernate/test-hibernate-pmtest.sh --reboot        # REAL hibernate; currently fails at resume
 ```
 
-`pm_test` is runtime-only and resets to `none` on reboot.
+Every step is appended and fsynced to `hibernate-test.log` next to the script, so the last line
+survives a forced power-off: a run whose last line says `ENTERING` never came back. The script
+refuses to run outside a text console, unloads `facetimehd` through Omarchy's own helper, and
+verifies `pm_test` / `disk` by read-back before every write to `/sys/power/state`.
+
+The first two stages are worth running on any new kernel: if either stops passing, something
+regressed in a phase that works today.
 
 ## If you want to pick this up
 
-In this order:
+The next step is to **make the failing resume boot visible**, then bisect by driver:
 
-1. **Disarm the S4 wake sources.** `echo ARPT | sudo tee /proc/acpi/wakeup` (it toggles), and
-   consider `XHC1`. Verify with `grep S4 /proc/acpi/wakeup`. Runtime-only — needs a systemd unit
-   to persist across reboots.
-2. **Make zram's exclusion durable** — lower its priority below the swapfile, or drop the zram
-   swap device entirely. A manual `swapoff` will not survive a sleep cycle.
-3. **Re-test with `pm_test` first**, then a real attempt with the **default `platform`** mode
-   (attempt 2's configuration, which got furthest) — not `shutdown`.
-4. **Add `no_console_suspend`** so a hang leaves usable console output.
-5. Unplug external USB/Thunderbolt devices before testing.
+1. For the resume boot, edit the limine entry to drop `quiet splash loglevel=0` and add
+   `ignore_loglevel`, so the restore crash prints on screen. Load `efi_pstore` before hibernating
+   so a panic may be captured.
+2. Run the `--reboot` stage and read (photograph) the last lines before the reset.
+3. Rule out drivers by unloading one before hibernating: `brcmfmac` (Wi-Fi), `applespi` (the SPI
+   topcase runs in PIO via `initcall_blacklist=dw_pci_driver_init`, an unusual configuration to
+   restore into), then consider `i915`.
+4. Only once `--reboot` round-trips is the firmware S4 power-off (`platform` mode, `ARPT` wake
+   source) worth revisiting. If S4 stays unusable, `HibernateMode=reboot` would be a usable
+   fallback at that point.
+
+Also unverified: which limine entry the resume boot used. Omarchy installs two kernels
+(`linux-omarchy` and stock `linux`); resuming under a different kernel than the one that wrote
+the image is a variable worth pinning.
 
 ## Prerequisites (already satisfied — not the problem)
 
-- Swapfile `/swap/swapfile`, 7.7 GB, **priority 0** (non-negative, so systemd accepts it as a
-  hibernation target).
-- `resume=/dev/mapper/root` and `resume_offset=1945620` on the kernel command line.
+- Swapfile `/swap/swapfile`, 7.7 GB, priority 0.
+- `resume=/dev/mapper/root` and `resume_offset=` on the kernel command line; the offset is
+  correct (`test_resume` wrote and read the image through it).
 - `/sys/power/resume` = `253:0`, `/sys/power/state` includes `disk`.
-- `resume` hook present in `HOOKS`, **after** `encrypt` (the LUKS device must exist before the
-  resume hook can read the image). Omarchy ships this via
-  `/etc/mkinitcpio.conf.d/omarchy_resume.conf`.
+- `resume` hook via `/etc/mkinitcpio.conf.d/omarchy_resume.conf`.
 
 ## Safety notes
 
 - Take a snapshot before experimenting (`snapper -c root create -d "pre-hibernate"`).
-- After any forced power-off, check for damage: `sudo btrfs device stats /`,
-  `journalctl -k -b | grep -i 'btrfs.*error'`, `systemctl --failed`, and confirm no stale
-  `/sys/firmware/efi/efivars/HibernateLocation-*` variable remains.
-- A partially written image plus a resume attempt is the scenario that can corrupt a filesystem.
-  None occurred here, but it is the real risk of repeated attempts.
+- After any forced power-off: `sudo btrfs device stats /`,
+  `journalctl -k -b | grep -i 'btrfs.*error'`, `systemctl --failed`, `swapon --show`, and confirm
+  `/sys/power/disk` reads `[platform]`.
+- After a failed resume the next boot logs `PM: Image not found (code -22)`. That is expected:
+  the signature is consumed when the image is loaded.
